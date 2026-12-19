@@ -268,7 +268,11 @@ export class BedolagaSender implements ChannelSender {
   constructor(private readonly client: BedolagaClient) {}
 
   async send(conversation: Conversation, payload: SendPayload): Promise<SendResult> {
-    const externalMsgId = await this.client.reply(ticketIdOf(conversation), payload.text);
+    const tid = ticketIdOf(conversation);
+    const externalMsgId = await this.client.reply(tid, payload.text);
+    if (payload.keepOpen) {
+      await this.client.setStatus(tid, 'open');
+    }
     return { externalMsgId };
   }
 }
@@ -389,10 +393,6 @@ export class BedolagaPoller {
     const externalId = String(ticket.id);
 
     let conversation = this.store.findConversation('bedolaga', externalId, 'bedolaga-default');
-    // Первая встреча с тикетом — вся его переписка это история, а не новые
-    // события. Без этой отметки AI ответил бы на каждое сообщение архива,
-    // а SLA прислал бы уведомление по каждому старому тикету.
-    const backfill = forceBackfill || !conversation;
     if (!conversation) {
       conversation = this.store.upsertConversation({
         channel: 'bedolaga',
@@ -415,9 +415,13 @@ export class BedolagaPoller {
       this.store.setEscalated(conversation.id, conversation.escalated === 1, ticket.priority);
     }
 
+    const maxAgeMs = (config.ai.maxAgeMinutes ?? 60) * 60_000;
+    const isTicketInactive = ticket.status === 'closed' || ticket.status === 'resolved';
+
     let ingested = 0;
     for (const message of ticket.messages ?? []) {
       const at = parseTimestamp(message);
+      const backfill = forceBackfill || isTicketInactive || (Date.now() - at > maxAgeMs);
       const text = message.message_text ?? '';
       const fileId = await this.resolveMediaFileId(ticket.id, message);
 

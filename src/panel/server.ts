@@ -930,7 +930,7 @@ export async function startWeb({ store, outbox, bot, notifier, customers, remnaw
         id: -1, channel: 'tg_dm', escalated: 0, handoff_at: null,
         ai_mode: 'auto', last_inbound_at: Date.now(),
       } as Conversation;
-      const verdict = decide(store, probe, text, draft, hits.length);
+      const verdict = decide(store, probe, text, { ...draft, modelNeedsHuman: draft.needsHuman }, hits.length);
 
       return {
         draft,

@@ -165,6 +165,8 @@ export class RemnawaveClient {
       headers: {
         authorization: `Bearer ${this.token}`,
         'content-type': 'application/json',
+        'x-forwarded-proto': 'https',
+        'x-forwarded-for': '127.0.0.1',
         ...(init.headers ?? {}),
       },
       signal: AbortSignal.timeout(20_000),

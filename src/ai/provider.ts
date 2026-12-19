@@ -112,6 +112,8 @@ export interface AiDraft {
   reply: string;
   confidence: number;
   needsHuman: boolean;
+  /** needs_human, выставленный самой моделью (needsHuman ещё добавляет «база знаний пуста»). */
+  modelNeedsHuman?: boolean;
   reason: string;
   /** В сообщениях нет вопроса: болтовня, благодарность, «ок». */
   noRequest: boolean;

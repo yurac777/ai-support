@@ -222,15 +222,19 @@ export class Responder {
     const message = pending.at(-1);
     if (!message) return;
 
+    // Признак того, что модель получила изображение: ошибка такой модели
+    // должна уводить диалог человеку, а не оставлять клиента без ответа.
+    let imageTurn = false;
+
     // Тон считаем всегда, даже когда AI молчит: оператор должен узнать,
     // что клиент на взводе, независимо от режима.
     const plainText = pending.map((item) => item.text?.trim()).filter(Boolean).join('\n');
     const pendingIds = pending.map((item) => item.id);
     const pendingAttachments = this.store.attachmentsFor(pendingIds);
-    const hasImage = config.ai.vision && pending.some((item) =>
+    const hasPhoto = pending.some((item) =>
       item.media_type === 'photo'
       || pendingAttachments[item.id]?.some((attachment) => attachment.media_type === 'photo'));
-    const clientText = plainText || (hasImage ? '[Клиент приложил изображение без подписи]' : '');
+    const clientText = plainText || (hasPhoto ? '[Клиент приложил изображение без подписи]' : '');
     const tone = toneOf(clientText);
     if (tone === 'агрессивный') {
       this.store.setEscalated(conversation.id, true, 'high');
@@ -275,6 +279,25 @@ export class Responder {
       const liveConversation = this.store.getConversation(conversation.id) ?? conversation;
       const service = resolveService(this.store, liveConversation);
 
+      // Скриншот без работающего распознавания не должен молча пропадать:
+      // клиент ждёт разбора картинки, поэтому такой диалог надёжно уходит
+      // человеку, а не в текстовую модель.
+      const images = hasPhoto && config.ai.vision ? await visionImages(this.store, pendingIds) : [];
+      if (hasPhoto && images.length === 0) {
+        const reason = config.ai.vision
+          ? 'скриншот клиента не удалось прочитать — нужен оператор'
+          : 'просмотр изображений отключён — нужен оператор';
+        log.info('Диалог ' + conversation.id + ': изображение без автоматической обработки — передаю человеку');
+        this.store.logEvent('ai_image_handoff', conversation.id, {
+          reason: config.ai.vision ? 'image_unavailable' : 'vision_disabled',
+        });
+        if (!this.claimedByOperator(conversation.id, message.created_at)) {
+          await this.handOff(liveConversation, { excerpt: clientText, reason, tone });
+        }
+        return;
+      }
+      imageTurn = images.length > 0;
+
       // Выдержки режем: на бесплатных тарифах вход считается в тот же
       // дневной лимит, что и ответ, и длинная база съедает его за полдня.
       const knowledge = hits.length
@@ -296,7 +319,6 @@ export class Responder {
         `# Последнее сообщение клиента\n${clientText}`,
       ].join('\n\n');
 
-      const images = config.ai.vision ? await visionImages(this.store, pendingIds) : [];
       const content: string | ContentPart[] = images.length
         ? [{ type: 'text', text: prompt }, ...images.map((url): ContentPart => ({ type: 'image_url', image_url: { url } }))]
         : prompt;
@@ -333,6 +355,7 @@ export class Responder {
       const effectiveDraft = {
         ...draft,
         needsHuman: draft.needsHuman || hits.length === 0,
+        modelNeedsHuman: draft.needsHuman,
         reply: withServiceGreeting(draft.reply, service.greetingMessage, !liveConversation.first_response_at),
       };
 
@@ -429,7 +452,21 @@ export class Responder {
         return;
       }
       log.error(`Диалог ${conversation.id}: AI не смог ответить`, err);
-      this.store.logEvent('ai_error', conversation.id, { error: String(err) });
+      this.store.logEvent('ai_error', conversation.id, { error: String(err), image: imageTurn });
+      if (imageTurn) {
+        // Модель не справилась с изображением (нет vision, HTTP 400, сбой
+        // провайдера) — клиент не остаётся без ответа: передаём диалог
+        // человеку тем же надёжным путём, что и обычную эскалацию.
+        if (!this.claimedByOperator(conversation.id, message.created_at)) {
+          const fresh = this.store.getConversation(conversation.id) ?? conversation;
+          await this.handOff(fresh, {
+            excerpt: clientText,
+            reason: 'AI не обработал изображение: ' + (err as Error).message,
+            tone,
+          });
+        }
+        return;
+      }
       void this.notifier?.notify('ai_error', conversation, {
         excerpt: clientText,
         reason: (err as Error).message,
@@ -460,7 +497,7 @@ export class Responder {
 
     try {
       const service = resolveService(this.store, this.store.getConversation(conversation.id) ?? conversation);
-      await this.outbox.send(conversation.id, { text: service.handoffMessage }, 'ai');
+      await this.outbox.send(conversation.id, { text: service.handoffMessage, keepOpen: true }, 'ai');
       this.store.markHandoffNotified(conversation.id);
     } catch (err) {
       log.debug(`Диалог ${conversation.id}: не удалось предупредить о передаче`, err);
@@ -477,7 +514,7 @@ export class Responder {
     }
     try {
       const service = resolveService(this.store, this.store.getConversation(conversation.id) ?? conversation);
-      await this.outbox.send(conversation.id, { text: service.handoffMessage }, 'ai');
+      await this.outbox.send(conversation.id, { text: service.handoffMessage, keepOpen: true }, 'ai');
       this.store.markHandoffNotified(conversation.id);
     } catch (err) {
       log.debug(`Диалог ${conversation.id}: напоминание не ушло`, err);

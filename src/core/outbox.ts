@@ -7,6 +7,8 @@ export interface SendPayload {
   replyToExternalId?: string;
   /** Текст цитаты для истории: оригинал может быть не у нас. */
   replyExcerpt?: string;
+  /** Не переводить тикет в answered (оставить open при передаче специалисту). */
+  keepOpen?: boolean;
 }
 
 export interface SendResult {
@@ -88,6 +90,7 @@ export class Outbox {
       text,
       replyToExternalId: payload.replyToExternalId,
       replyExcerpt: payload.replyExcerpt,
+      keepOpen: payload.keepOpen,
     });
 
     // Отправка уже произошла: запись обязана состояться, поэтому ошибки

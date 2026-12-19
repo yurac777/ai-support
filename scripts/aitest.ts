@@ -19,10 +19,12 @@ process.env.AI_AUTO_PER_HOUR = '2';
 process.env.AI_HUMAN_HOLD_MINUTES = '30';
 process.env.AI_REASONING_EFFORT = 'none';
 process.env.AI_VISION_MODELS = 'qwen/qwen3.8-27b';
+process.env.AI_VISION_WAIT_MS = '0';
 process.env.LOG_LEVEL = 'error';
 const dir = mkdtempSync(join(tmpdir(), 'ai-support-ai-'));
 process.env.DB_PATH = join(dir, 'ai.db');
 process.env.KB_DIR = join(dir, 'kb');
+process.env.MEDIA_DIR = join(dir, 'media');
 
 const { decide, isSensitive, resolveMode } = await import('../src/ai/gate.js');
 const { parseDraft } = await import('../src/ai/provider.js');
@@ -210,6 +212,12 @@ check('двойное списание — чувствительно', isSensit
 check('угроза судом — чувствительно', isSensitive('буду жаловаться в прокуратуру'));
 check('просьба позвать человека — чувствительно', isSensitive('позовите оператора'));
 check('обычный вопрос — нет', !isSensitive('не подключается на айфоне, что делать'));
+check('чужие устройства (тикет #44) — чувствительно', isSensitive(
+  'в списке устройств периодически появляются какие-то Android-смартфоны, iPhone 14 и другие устройства, которых у меня вообще нет'));
+check('неизвестный айфон — чувствительно', isSensitive('появился неизвестный айфон в устройствах'));
+check('кто-то пользуется подпиской — чувствительно', isSensitive('кажется кто-то пользуется моей подпиской'));
+check('второй телефон — нет', !isSensitive('как подключить второй телефон'));
+check('лимит устройств — нет', !isSensitive('пишет превышен лимит устройств, как удалить старое'));
 
 // ---------- база знаний ----------
 console.log('\n[ база знаний ]');
@@ -547,6 +555,9 @@ console.log('\n[ уведомления ]');
   const calm = store.getConversation(conversation.id)!;
   check('уверенный ответ проходит вопреки needs_human при requireKb=false',
     decide(store, calm, 'обычный вопрос', { reply:'x', confidence:0.9, needsHuman:true, reason:'', noRequest:false, used: [1] }, 2).action === 'auto');
+  // Но если человека попросила сама модель, её reply — записка оператору, клиенту она не уходит.
+  check('просьба модели о человеке — вето и при requireKb=false',
+    decide(store, calm, 'можно оплатить через МТС?', { reply:'Клиент спрашивает об оплате через МТС.', confidence:1, needsHuman:true, modelNeedsHuman:true, reason:'', noRequest:false, used: [1] }, 2).action === 'suggest');
   rt2.requireKb = true;
   check('при опоре на базу needs_human уважается',
     decide(store, calm, 'обычный вопрос', { reply:'x', confidence:0.9, needsHuman:true, reason:'', noRequest:false, used: [1] }, 2).action === 'suggest');
@@ -638,6 +649,116 @@ console.log('\n[ передача человеку ]');
 
   rt3.aiMode = 'suggest'; rt3.requireKb = true;
   stubServer.close();
+}
+
+// ---------- изображения: надёжная эскалация человеку ----------
+console.log('\n[ изображения ]');
+{
+  const { Outbox } = await import('../src/core/outbox.js');
+  const { Responder } = await import('../src/ai/responder.js');
+  const { AiProvider: AP } = await import('../src/ai/provider.js');
+  const { saveMediaFile } = await import('../src/core/media.js');
+  const { runtime: rtImg } = await import('../src/core/settings.js');
+  const { config: cfg } = await import('../src/config.js');
+
+  const sent: string[] = [];
+  const box = new Outbox(store);
+  box.register('tg_dm', { send: async (_c, p) => { sent.push(p.text); return { externalMsgId: String(sent.length) }; } });
+  const notes: { kind: string; reason?: string }[] = [];
+  const notifier = {
+    configured: true,
+    lastError: null,
+    notify: async (kind: string, _c: unknown, details: { reason?: string }) => {
+      notes.push({ kind, reason: details?.reason });
+      return true;
+    },
+  } as never;
+
+  // Модель отвечает 400 на изображение, как WS Ollama без vision.
+  let imageRequests = 0;
+  const visionServer = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      if (raw.includes('image_url')) {
+        imageRequests += 1;
+        res.writeHead(400, { 'content-type': 'application/json' });
+        return res.end('{"error":{"message":"this model does not support image input"}}');
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"reply":"текстовый ответ","confidence":0.9}' } }] }));
+    });
+  });
+  await new Promise<void>((resolve) => visionServer.listen(0, '127.0.0.1', resolve));
+  const vPort = (visionServer.address() as { port: number }).port;
+  const imgResponder = new Responder(
+    store, box, { get: async () => null } as never, notifier, undefined,
+    new AP('http://127.0.0.1:' + vPort + '/v1', 'k', 'qwen/qwen3.8-27b'),
+  );
+  rtImg.aiMode = 'auto'; rtImg.requireKb = false; rtImg.handoffRepeatMinutes = 60;
+
+  const imgConv = store.upsertConversation({ channel: 'tg_dm', externalId: 'img', tgUserId: 8700, businessConnectionId: 'b1' });
+  const saved = store.recordInbound({
+    channel: 'tg_dm', externalId: 'img', text: 'вот ошибка на скриншоте', externalMsgId: 'im1',
+    mediaType: 'photo', mediaFileId: 'photo-1', sentAt: Date.now(),
+  })!;
+  const attachment = store.attachmentsFor([saved.message.id])[saved.message.id]![0]!;
+  const record = store.getAttachment(attachment.id)!;
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const savedPath = await saveMediaFile(record.file_ref, png);
+  store.markAttachmentDownloaded(attachment.id, savedPath, png.byteLength);
+
+  await imgResponder.handleInbound(store.getConversation(imgConv.id)!);
+  check('изображение отправлено vision-модели', imageRequests === 1, imageRequests);
+  check('при 400 на изображении клиент предупреждён о специалисте',
+    sent.length === 1 && sent[0]!.includes('специалисту'), sent);
+  check('диалог с изображением переведён в ожидание человека',
+    store.getConversation(imgConv.id)!.handoff_at !== null);
+  check('оператор получил handoff с причиной про изображение',
+    notes.some((item) => item.kind === 'handoff' && String(item.reason).includes('изображение')), notes);
+  check('клиенту не ушли внутренние детали ошибки',
+    sent.every((text) => !text.includes('400') && !text.includes('image_url')), sent);
+
+  const sentBefore = sent.length;
+  const notesBefore = notes.filter((item) => item.kind === 'handoff').length;
+  store.recordInbound({
+    channel: 'tg_dm', externalId: 'img', text: 'и ещё один скриншот', externalMsgId: 'im2',
+    mediaType: 'photo', mediaFileId: 'photo-2', sentAt: Date.now(),
+  });
+  await imgResponder.handleInbound(store.getConversation(imgConv.id)!);
+  check('повторный скриншот не запускает модель заново', imageRequests === 1, imageRequests);
+  check('повторный скриншот не дублирует сообщение клиенту', sent.length === sentBefore, sent);
+  check('повторный скриншот не дублирует handoff оператору',
+    notes.filter((item) => item.kind === 'handoff').length === notesBefore, notes);
+
+  // Скриншот без скачанного файла: vision не получает картинку — сразу человек.
+  const lostConv = store.upsertConversation({ channel: 'tg_dm', externalId: 'imglost', tgUserId: 8701, businessConnectionId: 'b1' });
+  store.recordInbound({
+    channel: 'tg_dm', externalId: 'imglost', text: '', externalMsgId: 'il1',
+    mediaType: 'photo', sentAt: Date.now(),
+  });
+  const beforeLostSent = sent.length;
+  await imgResponder.handleInbound(store.getConversation(lostConv.id)!);
+  check('скриншот без файла не уходит модели', imageRequests === 1, imageRequests);
+  check('скриншот без файла передан человеку',
+    store.getConversation(lostConv.id)!.handoff_at !== null && sent.length === beforeLostSent + 1, sent);
+
+  // Выключенный просмотр изображений: даже с подписью диалог уходит человеку.
+  const previousVision = cfg.ai.vision;
+  cfg.ai.vision = false;
+  const noVisionConv = store.upsertConversation({ channel: 'tg_dm', externalId: 'novision', tgUserId: 8702, businessConnectionId: 'b1' });
+  const beforeNoVision = sent.length;
+  store.recordInbound({
+    channel: 'tg_dm', externalId: 'novision', text: 'не подключается', externalMsgId: 'nv1',
+    mediaType: 'photo', mediaFileId: 'photo-3', sentAt: Date.now(),
+  });
+  await imgResponder.handleInbound(store.getConversation(noVisionConv.id)!);
+  check('при выключенном vision скриншот передан человеку',
+    store.getConversation(noVisionConv.id)!.handoff_at !== null && sent.length === beforeNoVision + 1, sent);
+  cfg.ai.vision = previousVision;
+
+  rtImg.aiMode = 'suggest'; rtImg.requireKb = true;
+  await new Promise<void>((resolve) => visionServer.close(() => resolve()));
 }
 
 // ---------- склейка сообщений ----------
